@@ -1,0 +1,10 @@
+# Artneko / Newneko 1 -- runtime dependencies
+#
+# Target environment (validated): Windows, Python 3.14, RTX 5060 Laptop (8GB), CUDA 12.8.
+# torch CUDA wheels are NOT on PyPI; install with the cu128 index:
+#
+#   pip install torch --index-url https://download.pytorch.org/whl/cu128
+#
+# Validated versions: torch 2.11.0+cu128, numpy 2.5.x
+torch>=2.11
+numpy>=2.5

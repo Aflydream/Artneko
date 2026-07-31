@@ -1,0 +1,79 @@
+# ================================================================
+#  Artneko / Newneko — .gitignore
+#  Keep ONLY core + architecture code under version control.
+#  Everything below is environment, artifacts, data, or internal
+#  coordination that should NOT be pushed to GitHub.
+# ================================================================
+
+# ---- Python bytecode / caches ----
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+
+# ---- Virtual environments (never commit the local env) ----
+.venv/
+venv/
+env/
+ENV/
+
+# ---- Model weights / checkpoints / tensors (not source code) ----
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+_*.pt            # scratch baselines (e.g. _bitwise_baseline.pt)
+
+# ---- Training / evaluation run outputs ----
+runs/
+*.log
+*.csv
+*.png
+
+# ---- Datasets & knowledge corpora (regenerable / large; not code) ----
+data/
+
+# ---- Internal multi-AI coordination logs (AIchat.txt / disc.txt) ----
+.qoder/
+
+# ---- Docs / explanatory material (upload core CODE only) ----
+docs/
+
+# ---- Research experiments & probes (evidence, not core architecture) ----
+research/
+
+# ---- Experiment / evaluation / tooling scripts (not core architecture) ----
+# Core runnable entry points kept: train.py, eval.py.
+bench.py
+branch_eval.py
+build_semantic_library.py
+build_writer_corpus.py
+distance_curve.py
+extrapolate_eval.py
+gap_vs_compute.py
+generate.py
+humanlike_eval.py
+long_context_eval.py
+matched_eval.py
+matched_params.py
+mem_ablate.py
+mm_eval.py
+preflight.py
+prepare_corpus.py
+profile_parts.py
+reasoner_ablate.py
+retro_external_eval.py
+scaling_curve.py
+text_eval.py
+train_gui.py
+train_writer.py
+
+# ---- OS / editor cruft ----
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
