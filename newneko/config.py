@@ -76,6 +76,15 @@ class NewnekoConfig:
     max_ponder_steps: int = 4
     ponder_epsilon: float = 1e-2    # halt when cumulative halt-prob > 1 - epsilon
     ponder_loss_weight: float = 1e-2
+    # MEASURED (copy task, d64/L2/w4, 400 steps, 3 seeds, max_ponder_steps=4):
+    #   ponder_loss_weight=1e-2 -> mean_steps 1.11 / 1.14 / 1.04
+    #   ponder_loss_weight=0.0  -> mean_steps 1.33 / 1.91 / 2.16
+    # At the default the reasoner halts after ~1 of 4 steps, i.e. the adaptive-depth
+    # "System-2" lever is effectively inert while still paying for its parameters. The
+    # term is a raw penalty on expected steps, with none of PonderNet's KL-to-a-geometric-
+    # prior counterweight, so nothing pushes back toward thinking longer. Accuracy impact
+    # was NOT resolvable at this scale (seed variance 0.44-0.81 dwarfs the difference) --
+    # if you are studying the reasoner, sweep this knob rather than trusting the default.
 
     # ---- latent multi-branch thinking (Coconut-style, arXiv:2412.06769) ----
     use_branch_reasoner: bool = False   # OFF by default -> single-branch path bitwise unchanged

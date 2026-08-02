@@ -75,9 +75,12 @@ class ByteLMTask:
     def sample(self, batch: int, device=None):
         n = self.data.numel()
         L = self.seq_len + 1
-        hi = max(1, n - L)
+        # +1 so the LAST full window (start = n - L) is reachable: randint's hi is exclusive,
+        # so the old `n - L` bound left the final bytes of the corpus permanently unsampled.
+        hi = max(1, n - L + 1)
         ix = torch.randint(0, hi, (batch,))
-        chunks = torch.stack([self.data[i:i + L] for i in ix])   # (B, L)
+        # advanced indexing instead of a per-sample python slice + stack
+        chunks = self.data[ix[:, None] + torch.arange(L)]        # (B, L)
         inp = chunks[:, :-1].contiguous()
         tgt = chunks[:, 1:].contiguous()
         if device is not None:

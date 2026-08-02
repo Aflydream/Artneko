@@ -52,11 +52,15 @@ class MultimodalEmbedder(nn.Module):
         text: torch.Tensor | None = None,        # (B, Lt) long
         image: torch.Tensor | None = None,       # (B, C, H, W) float
     ):
-        assert text is not None or image is not None, "need at least one modality"
+        if text is None and image is None:
+            raise ValueError("MultimodalEmbedder needs at least one modality (text and/or image)")
         pieces, mod_ids, text_mask = [], [], []
 
         if image is not None:
-            assert self.patch_embed is not None, "cfg.use_vision is False"
+            if self.patch_embed is None:
+                raise ValueError(
+                    "an image was passed but cfg.use_vision is False, so no patch embedder "
+                    "was built; set use_vision=True in the config")
             img_tok = self.patch_embed(image)                        # (B, P, D)
             B, P, _ = img_tok.shape
             img_tok = img_tok + self.modality_emb(

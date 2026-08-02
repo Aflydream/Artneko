@@ -218,6 +218,12 @@ class SparseEncoder(nn.Module):
     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
                 precision: torch.Tensor | None = None, salience: torch.Tensor | None = None,
                 mem_stream_window: int | None = None):
+        """Run every block. Returns (final hidden, summed MoE aux loss).
+
+        Per-layer hidden states are deliberately NOT collected: the only caller
+        discarded them, and holding the list kept every block's output alive for
+        the whole forward. Add an opt-in flag here if a probe ever needs them.
+        """
         # lightweight entry validation (once per forward, NOT in the per-block loop)
         if x.dim() != 3 or x.shape[0] <= 0 or x.shape[1] <= 0 or x.shape[2] != self.d_model:
             raise ValueError(
@@ -225,7 +231,6 @@ class SparseEncoder(nn.Module):
                 f"got {tuple(x.shape)}"
             )
         total_aux = x.new_zeros(())
-        hiddens = []
         # Recompute each block in backward instead of storing its activations: trades ~1 extra
         # forward of compute for a large activation-memory saving (the delta scan's per-chunk
         # tensors dominate), which is what lets bigger models / longer sequences fit in 8GB.
@@ -238,5 +243,4 @@ class SparseEncoder(nn.Module):
                 x, aux = blk(x, cos, sin, precision=precision, salience=salience,
                              mem_stream_window=mem_stream_window)
             total_aux = total_aux + aux
-            hiddens.append(x)
-        return x, hiddens, total_aux
+        return x, total_aux

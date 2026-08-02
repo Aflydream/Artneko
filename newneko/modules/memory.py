@@ -36,11 +36,17 @@ class EpisodicMemory(nn.Module):
         super().__init__()
         self.d_model = cfg.d_model
         self.n_heads = max(1, cfg.mem_heads)
-        assert cfg.d_model % self.n_heads == 0, "d_model must be divisible by mem_heads"
+        # raise, not assert: `python -O` strips asserts, and a silently mis-shaped memory
+        # would corrupt the scan rather than fail (same reason the config validates these).
+        if cfg.d_model % self.n_heads != 0:
+            raise ValueError(
+                f"d_model ({cfg.d_model}) must be divisible by mem_heads ({self.n_heads})")
         self.hd = cfg.d_model // self.n_heads               # per-head value dim
         self.kd = cfg.mem_key_dim if cfg.mem_key_dim > 0 else self.hd   # per-head key/query dim
-        if cfg.mem_phase:
-            assert self.kd % 2 == 0, "per-head key dim must be even when mem_phase is enabled"
+        if cfg.mem_phase and self.kd % 2 != 0:
+            raise ValueError(
+                f"mem_phase requires an even per-head key dim, got kd={self.kd} "
+                f"(mem_key_dim={cfg.mem_key_dim}, d_model={cfg.d_model}, mem_heads={self.n_heads})")
         self.scale = self.kd ** -0.5
         self.k_total = self.n_heads * self.kd
         self.top_k = cfg.mem_top_k
@@ -517,7 +523,8 @@ class EpisodicMemory(nn.Module):
         write_salience signal decides how strongly a token is committed to the store.
         Vectorised as at most two slice copies (no per-token python loop).
         """
-        assert self._store_k is not None, "call reset() before write()"
+        if self._store_k is None:
+            raise RuntimeError("EpisodicMemory.write() called before reset(batch_size, device)")
         # A chunk larger than the ring can at most leave its last `capacity` tokens behind;
         # clamp up front so the two-slice wrap logic below can never overflow (M3 fix).
         if H.shape[1] > self.capacity:
@@ -542,7 +549,8 @@ class EpisodicMemory(nn.Module):
 
     def read(self, H: torch.Tensor) -> torch.Tensor:
         """Retrieve from everything written so far. H: (B, C, D) -> (B, C, D)."""
-        assert self._store_k is not None, "call reset() before read()"
+        if self._store_k is None:
+            raise RuntimeError("EpisodicMemory.read() called before reset(batch_size, device)")
         if self._fill == 0:
             return H.new_zeros(H.shape[0], H.shape[1], self.d_model)
         q = self.q_proj(H).view(H.shape[0], H.shape[1], self.n_heads, self.kd)

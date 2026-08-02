@@ -34,9 +34,11 @@ class BPELMTask:
     def sample(self, batch: int, device=None):
         n = self.data.numel()
         L = self.seq_len + 1
-        hi = max(1, n - L)
+        # +1 so the last full window is reachable (randint's hi is exclusive); advanced
+        # indexing instead of a per-sample python slice + stack. Mirrors ByteLMTask.sample.
+        hi = max(1, n - L + 1)
         ix = torch.randint(0, hi, (batch,))
-        chunks = torch.stack([self.data[i:i + L] for i in ix])   # (B, L) token ids
+        chunks = self.data[ix[:, None] + torch.arange(L)]        # (B, L) token ids
         inp = chunks[:, :-1].contiguous()
         tgt = chunks[:, 1:].contiguous()
         if device is not None:

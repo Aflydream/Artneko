@@ -71,6 +71,11 @@ def _lm_jepa_loss(head: PredictiveHead, out: dict, targets: torch.Tensor):
 
     ``targets`` uses ignore_index=-100 for positions with no supervision (e.g. image
     patch positions in a VLM, which are context only).
+
+    The reported metrics are pulled to the host in ONE transfer. Reading each scalar
+    with float()/.item() cost five separate device syncs per training step, which
+    stalled the CUDA pipeline exactly the way the MoE dispatch and the reasoner's
+    early-exit check go out of their way to avoid.
     """
     h = out["hidden"]
     logits = head.logits(h)
@@ -79,13 +84,13 @@ def _lm_jepa_loss(head: PredictiveHead, out: dict, targets: torch.Tensor):
     )
     jepa = head.jepa_loss(h)
     total = lm_loss + out["moe_aux"] + out["ponder_loss"] + jepa + out["surprise_loss"]  # surprise aux (0 when off)
-    metrics = {
-        "loss": float(total.detach()),
-        "lm": float(lm_loss.detach()),
-        "moe_aux": float(out["moe_aux"].detach()),
-        "ponder": float(out["ponder_loss"].detach()),
-        "jepa": float(jepa.detach()) if torch.is_tensor(jepa) else float(jepa),
-    }
+
+    jepa_t = jepa if torch.is_tensor(jepa) else h.new_tensor(float(jepa))
+    names = ["loss", "lm", "moe_aux", "ponder", "jepa"]
+    scalars = [total, lm_loss, out["moe_aux"], out["ponder_loss"], jepa_t]
     if out["mean_steps"] is not None:
-        metrics["mean_steps"] = float(out["mean_steps"])
-    return total, metrics
+        names.append("mean_steps")
+        scalars.append(out["mean_steps"])
+    # one device->host transfer for every metric, instead of one per metric
+    values = torch.stack([s.detach().reshape(()).float() for s in scalars]).tolist()
+    return total, dict(zip(names, values))

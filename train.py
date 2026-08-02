@@ -18,6 +18,7 @@ import math
 import os
 import sys
 import time
+import warnings
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -44,6 +45,10 @@ def build_model(kind: str, vocab: int, args, device):
         cfg = TransformerConfig(
             vocab_size=vocab, d_model=args.d_model, n_layers=args.n_layers,
             n_heads=args.n_heads, max_seq_len=args.max_seq_len,
+            # `--window` is Newneko's local attention window; the baseline keeps its own knob so
+            # the default stays GLOBAL attention (the reference upper bound every eval assumes).
+            # Set --tf-window to build the compute-matched sliding-window baseline instead.
+            window=getattr(args, "tf_window", 0),
         )
         return TransformerLM(cfg).to(device), cfg
     raise ValueError(kind)
@@ -52,13 +57,14 @@ def build_model(kind: str, vocab: int, args, device):
 @torch.no_grad()
 def evaluate(model, task, batch: int, device, n_batches: int = 8) -> float:
     """Accuracy over supervised positions (synthetic answer accuracy / next-byte accuracy)."""
+    was_training = model.training        # restore the caller's mode, don't force train()
     model.eval()
     accs = []
     for _ in range(n_batches):
         inputs, targets = task.sample(batch, device)
         logits = model.logits(inputs)
         accs.append(answer_accuracy(logits, targets))
-    model.train()
+    model.train(was_training)
     return sum(accs) / len(accs)
 
 
@@ -70,6 +76,7 @@ def evaluate_lm(model, task, batch: int, device, n_batches: int = 16):
     tokenizer-free, length-normalised score to compare byte-level models.
     """
     import torch.nn.functional as F
+    was_training = model.training
     model.eval()
     tot_nats, tot_tok, tot_correct = 0.0, 0, 0
     for _ in range(n_batches):
@@ -80,14 +87,16 @@ def evaluate_lm(model, task, batch: int, device, n_batches: int = 16):
             logits.reshape(-1, v), targets.reshape(-1), reduction="sum").item()
         tot_tok += targets.numel()
         tot_correct += (logits.argmax(-1) == targets).sum().item()
-    model.train()
+    model.train(was_training)
     ce = tot_nats / max(1, tot_tok)                 # nats/byte
-    return ce / math.log(2), math.exp(ce), tot_correct / max(1, tot_tok)
+    # exp() overflows to inf well before ppl is meaningful; cap so logs/plots stay usable
+    ppl = math.exp(ce) if ce < 60 else float("inf")
+    return ce / math.log(2), ppl, tot_correct / max(1, tot_tok)
 
 
 def train(model, task, *, steps, batch, lr, device, eval_every, log=True, bf16=False, grad_accum=1,
           lr_schedule="constant", val_task=None, ckpt=None, ckpt_every=0, start_step=0, opt=None,
-          progress_cb=None):
+          progress_cb=None, sched_state=None):
     # progress_cb(record: dict) is an OPTIONAL live-metrics hook (default None -> behaviour
     # unchanged) so a GUI/HUD can stream loss/ppl/step/speed without parsing stdout.
     # standard practice: no weight decay on 1-D params (norms, biases, gate scalars)
@@ -100,8 +109,27 @@ def train(model, task, *, steps, batch, lr, device, eval_every, log=True, bf16=F
     # A constant LR leaves the last fraction of a percent of accuracy on the table on
     # exact-answer tasks; cosine decay lets the solution settle. Opt-in so existing
     # scripts are unchanged, and applied to every model in a comparison for fairness.
-    sched = (torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps)
-             if lr_schedule == "cosine" else None)
+    sched = None
+    if lr_schedule == "cosine":
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps)
+        if sched_state is not None:
+            # Resume the SAME curve: state_dict carries base_lrs + last_epoch, so the decay
+            # continues where it stopped (the checkpoint's peak lr wins over --lr here).
+            sched.load_state_dict(sched_state)
+        elif start_step > 0:
+            # Legacy checkpoint with no scheduler state. base_lrs were just read off a
+            # resumed optimizer, i.e. the DECAYED lr would be mistaken for the peak -- pin
+            # the peak back to `lr`, rebuild, then fast-forward the curve to start_step.
+            for g in opt.param_groups:
+                g["lr"] = lr
+                g.pop("initial_lr", None)
+            sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps)
+            with warnings.catch_warnings():
+                # we are replaying a schedule, not training; torch's "step() before
+                # optimizer.step()" ordering warning does not apply to a fast-forward
+                warnings.filterwarnings("ignore", message=r".*before `optimizer\.step\(\)`.*")
+                for _ in range(start_step):
+                    sched.step()
     is_lm = getattr(task, "is_lm", False)
     use_amp = bf16 and device.type == "cuda"     # bf16 autocast on GPU only (8GB envelope)
     history = []
@@ -138,7 +166,7 @@ def train(model, task, *, steps, batch, lr, device, eval_every, log=True, bf16=F
                 metrics.update(val_bpb=bpb, val_ppl=ppl, acc=acc, step=step)
                 if bpb < best_bpb and ckpt:
                     best_bpb = bpb
-                    _save_ckpt(ckpt.replace(".pt", ".best.pt"), model, opt, step, metrics)
+                    _save_ckpt(ckpt.replace(".pt", ".best.pt"), model, opt, step, metrics, sched)
                 if log:
                     tag = "val" if val_task is not None else "train"
                     print(f"step {step:6d} | loss {metrics['lm']:.3f} | {tag} bpb {bpb:.3f} "
@@ -152,7 +180,7 @@ def train(model, task, *, steps, batch, lr, device, eval_every, log=True, bf16=F
                     print(f"step {step:5d} | loss {metrics['lm']:.3f} | acc {acc:.3f}{extra}")
             history.append(metrics)
         if ckpt and ckpt_every and (step % ckpt_every == 0 or step == steps):
-            _save_ckpt(ckpt, model, opt, step, metrics)
+            _save_ckpt(ckpt, model, opt, step, metrics, sched)
         if progress_cb is not None:
             # live HUD feed: one record per step (train loss dense; val_* only on eval steps).
             # Never let reporting crash training.
@@ -172,8 +200,8 @@ def train(model, task, *, steps, batch, lr, device, eval_every, log=True, bf16=F
     return history
 
 
-def _save_ckpt(path, model, opt, step, metrics):
-    """Persist enough to resume: weights, optimizer state, step, last metrics, config."""
+def _save_ckpt(path, model, opt, step, metrics, sched=None):
+    """Persist enough to resume: weights, optimizer + LR-schedule state, step, metrics, config."""
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -182,6 +210,8 @@ def _save_ckpt(path, model, opt, step, metrics):
         "step": step,
         "model": model.state_dict(),
         "opt": opt.state_dict(),
+        # without this a resumed cosine run restarts at its peak lr and never finishes decaying
+        "sched": sched.state_dict() if sched is not None else None,
         "metrics": metrics,
         "config": cfg.to_dict() if cfg is not None else None,
     }, path)
@@ -204,6 +234,8 @@ def main():
     ap.add_argument("--n-layers", type=int, default=4)
     ap.add_argument("--n-heads", type=int, default=4)
     ap.add_argument("--window", type=int, default=8)
+    ap.add_argument("--tf-window", type=int, default=0,
+                    help="transformer baseline attention window (0 = global; --window is Newneko-only)")
     ap.add_argument("--max-seq-len", type=int, default=2048)
     ap.add_argument("--n-experts", type=int, default=8)
     ap.add_argument("--moe-top-k", type=int, default=2)
@@ -242,10 +274,10 @@ def main():
 
     model, cfg = build_model(args.model, task.vocab_size, args, device)
 
-    # optional resume: restore weights + optimizer + step from a checkpoint
-    opt, start_step = None, 0
+    # optional resume: restore weights + optimizer + LR schedule + step from a checkpoint
+    opt, start_step, sched_state = None, 0, None
     if args.resume:
-        ck = torch.load(args.resume, map_location=device)
+        ck = torch.load(args.resume, map_location=device, weights_only=True)
         model.load_state_dict(ck["model"])
         decay = [p for p in model.parameters() if p.requires_grad and p.ndim >= 2]
         no_decay = [p for p in model.parameters() if p.requires_grad and p.ndim < 2]
@@ -254,18 +286,24 @@ def main():
              {"params": no_decay, "weight_decay": 0.0}], lr=args.lr)
         opt.load_state_dict(ck["opt"])
         start_step = ck.get("step", 0)
-        print(f"resumed from {args.resume} at step {start_step}")
+        sched_state = ck.get("sched")           # None for pre-fix checkpoints -> fast-forward
+        print(f"resumed from {args.resume} at step {start_step}"
+              f"{'' if sched_state else ' (no LR-schedule state; fast-forwarding the curve)'}")
 
     total = model.num_parameters()
     active = model.num_parameters(active=True)
     vinfo = f" val_bytes={val_task.data.numel():,}" if val_task is not None else ""
+    # effective window of the model actually built (Newneko: window_size; baseline: window,
+    # 0 = global) -- printing args.window here would misreport the transformer baseline.
+    eff_window = getattr(cfg, "window_size", getattr(cfg, "window", 0))
     print(f"model={args.model} task={args.task} seq_len={task.seq_len} "
-          f"window={args.window} params total={total:,} active/token={active:,} "
+          f"window={eff_window or 'global'} params total={total:,} active/token={active:,} "
           f"device={device}{vinfo}")
     train(model, task, steps=args.steps, batch=args.batch, lr=args.lr,
           device=device, eval_every=args.eval_every, bf16=args.bf16, grad_accum=args.grad_accum,
           lr_schedule=args.lr_schedule, val_task=val_task,
-          ckpt=args.ckpt or None, ckpt_every=args.ckpt_every, start_step=start_step, opt=opt)
+          ckpt=args.ckpt or None, ckpt_every=args.ckpt_every, start_step=start_step, opt=opt,
+          sched_state=sched_state)
 
 
 if __name__ == "__main__":

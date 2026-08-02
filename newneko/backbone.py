@@ -39,6 +39,10 @@ class ArtnekoBackbone(nn.Module):
         self.final_norm = RMSNorm(cfg.d_model, cfg.norm_eps)
         self._rope_cache = None
         self._rope_len = 0
+        # Streaming long-context switch, set by Newneko1.long_context_logits() around a forward.
+        # Declared here (rather than conjured by setattr + read via getattr) so the contract is
+        # visible on the class: None = ordinary bounded forward, int = windowed state-carry.
+        self._mem_stream_window: int | None = None
 
     def _rope(self, T: int, device, dtype):
         if (self._rope_cache is None or self._rope_len < T
@@ -57,6 +61,16 @@ class ArtnekoBackbone(nn.Module):
                 f"got {tuple(x.shape)}"
             )
         B, T, _ = x.shape
+        # max_seq_len used to be documented-but-unenforced: RoPE grows on demand and the memory is
+        # content-addressed, so an over-length batch quietly ran off the trained position range
+        # instead of failing. Enforce it -- except on the streaming path, whose whole purpose is
+        # unbounded context (long_context_logits sets _mem_stream_window).
+        if self._mem_stream_window is None and T > self.cfg.max_seq_len:
+            raise ValueError(
+                f"sequence length {T} exceeds max_seq_len={self.cfg.max_seq_len}. Raise "
+                f"max_seq_len, shorten the batch, or use Newneko1.long_context_logits(tokens, "
+                f"mem_window=...) to stream unbounded context at O(mem_window) memory."
+            )
         cos, sin = self._rope(T, x.device, x.dtype)
 
         # gate: memory-control signals from the input state (they act inside the blocks)
@@ -72,8 +86,8 @@ class ArtnekoBackbone(nn.Module):
             surprise, surprise_aux = self.surprise_est(x)
             salience = salience * (0.5 + surprise) if salience is not None else (0.5 + surprise)
 
-        h, _hiddens, moe_aux = self.encoder(x, cos, sin, precision=precision, salience=salience,
-                                            mem_stream_window=getattr(self, "_mem_stream_window", None))
+        h, moe_aux = self.encoder(x, cos, sin, precision=precision, salience=salience,
+                                  mem_stream_window=self._mem_stream_window)
 
         # slow-stream pillar: coarse chunk-level background channel as a residual delta
         if self.slow_stream is not None:

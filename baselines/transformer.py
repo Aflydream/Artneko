@@ -103,6 +103,11 @@ class TransformerLM(nn.Module):
 
     def forward(self, tokens):
         B, T = tokens.shape
+        if T > self.cfg.max_seq_len:
+            # matches ArtnekoBackbone: max_seq_len is a real bound, not a decorative field
+            raise ValueError(
+                f"sequence length {T} exceeds max_seq_len={self.cfg.max_seq_len}; "
+                f"raise max_seq_len or shorten the batch")
         x = self.embed(tokens)
         cos, sin = self._rope_cache(T, x.device, x.dtype)
         for blk in self.blocks:

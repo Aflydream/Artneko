@@ -79,6 +79,14 @@ class ConfidenceFusion(nn.Module):
         return (weight * states).sum(dim=1)                 # (B, T, D)
 
 
+# Registries backing cfg.branch_fusion / cfg.adaptive_width_metric. Both fields used to be
+# validated against a single legal value in config.py and then never read here, so the config
+# knob was decorative. Dispatching through these tables makes the field genuinely select the
+# behaviour, and adding a variant is one entry instead of an edit in two files.
+BRANCH_FUSIONS = {"confidence": ConfidenceFusion}
+DIFFICULTY_METRICS = ("halt_entropy",)
+
+
 class IterativeReasoner(nn.Module):
     """Adaptive-depth ponder reasoner with optional multi-branch / adaptive width.
 
@@ -111,13 +119,23 @@ class IterativeReasoner(nn.Module):
             # the single-branch computation replicated K times.
             self.branch_halt_bias = nn.Parameter(torch.zeros(self.n_branches))
             self.branch_state_bias = nn.Parameter(torch.zeros(self.n_branches, cfg.d_model))
-            self.fusion = ConfidenceFusion(cfg.d_model, self.n_branches)
+            fusion_cls = BRANCH_FUSIONS.get(cfg.branch_fusion)
+            if fusion_cls is None:
+                raise ValueError(
+                    f"unknown branch_fusion {cfg.branch_fusion!r}; "
+                    f"available: {sorted(BRANCH_FUSIONS)}")
+            self.fusion = fusion_cls(cfg.d_model, self.n_branches)
             # construction-time dispatch: rebinding the public entry points keeps
             # the single-branch forward()/infer() below byte-for-byte untouched
             # (nn.Module.__call__ resolves the instance attribute first)
             if getattr(cfg, "use_adaptive_width", False):
                 # cognitive-load triage: easy samples stay single-branch, only
                 # hard ones expand to K branches
+                if cfg.adaptive_width_metric not in DIFFICULTY_METRICS:
+                    raise ValueError(
+                        f"unknown adaptive_width_metric {cfg.adaptive_width_metric!r}; "
+                        f"available: {list(DIFFICULTY_METRICS)}")
+                self.adaptive_metric = cfg.adaptive_width_metric
                 self.adaptive_threshold = cfg.adaptive_width_threshold
                 self.forward = self._adaptive_forward
                 self.infer = self._adaptive_infer
@@ -265,7 +283,11 @@ class IterativeReasoner(nn.Module):
     @torch.no_grad()
     def _triage_difficulty(self, h: torch.Tensor,
                            halt_logit_bias: torch.Tensor | None) -> torch.Tensor:
-        """Per-sample difficulty in [0, 1] from the first-step halt entropy.
+        """Per-sample difficulty in [0, 1] -- the ``"halt_entropy"`` metric.
+
+        This implements the only entry in ``DIFFICULTY_METRICS``; ``self.adaptive_metric``
+        (validated at construction) names it. A second metric goes here as a branch plus
+        one registry entry.
 
         One extra grad-free _substep on the unpacked (B, T, D) input: the base
         loops do not expose their internal halt probabilities (and stay
@@ -327,8 +349,9 @@ class IterativeReasoner(nn.Module):
         if halt_logit_bias is not None:
             bias_hard = halt_logit_bias.expand(B, T).index_select(0, hard_idx)
         refined, _, info_hard = self._branch_forward(h_hard, bias_hard, max_steps, use_ckpt)
-        # out-of-place index_copy keeps autograd intact: easy rows route gradients
-        # through the triage pass, hard rows through the packed K-branch pass
+        # out-of-place index_copy keeps autograd intact: easy rows route gradients through the
+        # full-batch single-branch pass above, hard rows through the packed K-branch pass.
+        # (The triage pass itself is @torch.no_grad() and carries no gradient either way.)
         out = base_out.index_copy(0, hard_idx, refined)
         # STRICT per-sample ponder (NOT a mix of differently-normalised batch means):
         # each easy row keeps its triage expected-steps; each hard row takes the mean

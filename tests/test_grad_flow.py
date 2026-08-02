@@ -75,7 +75,7 @@ def test_encoder_ckpt_grad_parity():
     def run(use_ckpt: bool):
         enc.grad_checkpoint = use_ckpt        # same instance/weights, only the flag differs
         enc.zero_grad(set_to_none=True)
-        out, hiddens, aux = enc(x0.clone(), cos, sin, precision=precision, salience=salience)
+        out, aux = enc(x0.clone(), cos, sin, precision=precision, salience=salience)
         (out.square().mean() + aux).backward()
         return {n: p.grad.detach().clone() for n, p in enc.named_parameters()
                 if p.grad is not None}
