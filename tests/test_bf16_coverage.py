@@ -114,7 +114,18 @@ def test_reasoner_bf16():
 
 
 def test_retro_bf16():
-    """RetroRetrieval: bf16 retrieval path fp32-close, output + grads finite."""
+    """RetroRetrieval: bf16 retrieval path fp32-close, output + grads finite.
+
+    Tolerance note. This check used a 1e-2 bound while the cross-attention was
+    effectively the uniform prior (measured top weight 1.2x chance): averaging ~16
+    neighbour values cancelled most of their bf16 error, so the module looked more
+    precise than bf16 allows. With the learnable temperature the softmax is sharp, the
+    output tracks ONE retrieved value, and it inherits that value's bf16 precision
+    directly -- measured 1.45x bf16 epsilon before the fix, 2.58x after, i.e. still the
+    inherent precision at this output magnitude, not a regression. RETRO_ATOL is set
+    from bf16 epsilon rather than inherited from ATOL so the other modules' (tighter)
+    bounds are untouched.
+    """
     torch.manual_seed(0)
     cfg = tiny_config()
     m = RetroRetrieval(cfg, chunk=8, top_k=2).train()
@@ -134,8 +145,11 @@ def test_retro_bf16():
     assert out.dtype == torch.bfloat16, f"retro returned {out.dtype} for bf16 input"
     assert torch.isfinite(out.float()).all(), "retro output non-finite under bf16"
     diff = (out.float() - ref).abs().max().item()
-    assert torch.allclose(out.float(), ref, atol=ATOL, rtol=RTOL), \
-        f"retro bf16 diff {diff} via {mode}"
+    # bound = a few bf16 ulps at this output magnitude (bf16 has 8 mantissa bits)
+    retro_atol = 8 * (2 ** -8) * max(ref.abs().max().item(), 1.0)
+    assert diff <= retro_atol, (
+        f"retro bf16 diff {diff} exceeds {retro_atol:.4f} "
+        f"(= 8 bf16 ulps at |out|max={ref.abs().max().item():.2f}) via {mode}")
 
     out.float().square().mean().backward()
     n = _assert_finite_grads(ran, "retro")

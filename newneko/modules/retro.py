@@ -42,6 +42,16 @@ class RetroRetrieval(nn.Module):
         self.k_proj = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
         self.v_proj = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
         self.out_proj = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
+        # LEARNABLE cross-attention temperature. self.scale = dh**-0.5 is the textbook
+        # Transformer scaling, which assumes UNNORMALISED q,k with unit per-dim variance
+        # (so q.k ~ N(0, dh)). Here the keys are unit-normalised over the full d_model, so
+        # q.k is a bounded cosine and dividing by sqrt(dh) shrinks it further: measured
+        # logit spread 0.38-0.47 against a needed log(kc*C) of 4.2-5.6, i.e. a top attention
+        # weight of 1.21-1.26x chance. The cross-attention WAS the uniform prior -- which is
+        # exactly the "honest negative" recorded in retro_external_eval.py's docstring.
+        # Init log(20): with cosine logits in [-1,1] that clears log(256)=5.5 comfortably.
+        # (The same bug and the same fix apply to memory.EpisodicMemory._retrieve.)
+        self.logit_scale = nn.Parameter(torch.tensor(20.0).log())
         # intra-chunk positional channel for the cross-attention. Content embeddings alone
         # cannot tell WHICH token inside a retrieved chunk to copy ("the j-th byte after the
         # key"): a causal encoding of the neighbour chunk stores no successor content at a
@@ -102,6 +112,9 @@ class RetroRetrieval(nn.Module):
 
         q = self.q_proj(H)                                   # (B,Tp,D)
         kk = F.normalize(self.k_proj(H), dim=-1)             # unit keys (content-addressing)
+        # unit-normalise the query the same way, so the cross-attention logit below is a
+        # true cosine in [-1,1] and the learnable temperature fully controls its sharpness
+        q = F.normalize(q, dim=-1)
         vv = self.v_proj(H)
         qb = q.view(B, nb, C, D)
         kb = kk.view(B, nb, C, D)
@@ -150,12 +163,17 @@ class RetroRetrieval(nn.Module):
         ipos = torch.arange(C, device=H.device)
         qr = self._intra_rope(qb, ipos)                                # (B,nb,C,D)
         nkr = self._intra_rope(nk.view(B, nb, kc, C, D), ipos).reshape(B, nb, kc * C, D)
-        att = torch.einsum("bicd,bind->bicn", qr, nkr) * self.scale    # (B,nb,C,kc*C)
-        att = att + self.pos_bias.repeat(1, kc)              # additive non-relative layouts
+        # Logits in fp32, like the softmax below. The learnable temperature multiplies the
+        # cosine by ~20, so it multiplies the score's rounding error by ~20 too: a bf16
+        # cosine carries ~2e-3 of quantisation, which becomes ~4e-2 of logit error and can
+        # flip which neighbour wins a now-sharp softmax. (Under fp32 this cast is a no-op.)
+        att = torch.einsum("bicd,bind->bicn", qr.float(), nkr.float())  # (B,nb,C,kc*C) cosine
+        att = att * self.logit_scale.exp().clamp(max=100.0).float()     # learnable temperature
+        att = att + self.pos_bias.repeat(1, kc).float()      # additive non-relative layouts
         vmask = valid.view(B, nb, kc, 1).expand(B, nb, kc, C).reshape(B, nb, 1, kc * C)
         att = att.masked_fill(~vmask, neg)
-        # softmax in fp32 for low-precision robustness (fp32 input: .float() is a no-op)
-        w = torch.nan_to_num(F.softmax(att.float(), dim=-1), nan=0.0).to(att.dtype)  # chunk 0 has no neighbours -> 0
+        # softmax in fp32 for low-precision robustness (att is already fp32 above)
+        w = torch.nan_to_num(F.softmax(att, dim=-1), nan=0.0).to(nv.dtype)  # chunk 0 -> 0
         ctx = torch.einsum("bicn,bind->bicd", w, nv)                   # (B,nb,C,D)
         # softmax over an all-masked row returns UNIFORM weights (not nan), which would average
         # non-existent neighbours; explicitly zero chunks that have no valid neighbour (e.g. chunk 0).

@@ -34,6 +34,14 @@ class NewnekoConfig:
     moe_top_k: int = 2
     d_ff: int = 0                   # 0 -> defaults to 4 * d_model in __post_init__
     moe_aux_loss_weight: float = 1e-2
+    # Dispatch mode. 0.0 = exact sorted dispatch (every routed token reaches its expert,
+    # but costs one counts.tolist() device sync per layer per forward and has data-dependent
+    # shapes). > 0 = fixed-capacity dispatch: each expert gets ceil(N*top_k/E * factor)
+    # slots, so shapes are static and nothing touches the host -- which is what makes the
+    # forward CUDA-graph capturable. Measured: that sync was the ONLY capture blocker in the
+    # eval forward, and the model is launch-bound (T=512, batch 1->16 = 16x work for 1.2x
+    # time). Tokens past capacity are dropped, so 1.25-2.0 is the useful range.
+    moe_capacity_factor: float = 0.0
 
     # ---- dual memory (gated multi-head delta-net + episodic kNN store) ----
     use_memory: bool = True

@@ -82,13 +82,30 @@ def main():
 
     full = next(a for n, _, a in rows if "full" in n)
     abl = next(a for n, _, a in rows if "no memory" in n)
+    tf_acc = next(a for n, _, a in rows if "Transformer" in n)
+    full_p = next(p for n, p, _ in rows if "full" in n)
+    tf_p = next(p for n, p, _ in rows if "Transformer" in n)
     print("\nVerdict:")
     print(f"  memory ON  acc = {full:.3f}")
     print(f"  memory OFF acc = {abl:.3f}")
     if full > abl + 0.15:
-        print("  => Episodic memory delivers long-range recall the window alone cannot. PASS")
+        print("  [ablation] Episodic memory delivers long-range recall the window alone cannot. PASS")
     else:
-        print("  => No clear memory benefit yet; increase --steps or --n-pairs, or check config.")
+        print("  [ablation] No clear memory benefit yet; increase --steps or --n-pairs, or check config.")
+    # The ablation above only compares Newneko against itself. Report the cross-model result too:
+    # a memory-vs-no-memory win says nothing about whether the architecture beats the incumbent,
+    # and quoting the ablation alone reads as a Transformer win when it is not one.
+    print(f"\n  vs baseline: Newneko {full:.3f} @ {full_p:,} active/token   "
+          f"Transformer {tf_acc:.3f} @ {tf_p:,} active/token")
+    if full >= tf_acc and full_p <= tf_p:
+        print("  [baseline] Newneko matches/beats the global Transformer at no greater active cost.")
+    elif full >= tf_acc:
+        print(f"  [baseline] Accuracy matched/beaten, but at {full_p / tf_p:.2f}x the active params "
+              f"-- not yet a compute win.")
+    else:
+        print(f"  [baseline] Newneko is BEHIND the global Transformer ({full:.3f} vs {tf_acc:.3f}) "
+              f"at {full_p / tf_p:.2f}x the active params. The ablation above is a mechanism check, "
+              f"NOT evidence of an architectural advantage.")
 
 
 if __name__ == "__main__":

@@ -61,8 +61,32 @@ class EpisodicMemory(nn.Module):
         self.deconv_read = cfg.mem_deconv_read
         self.deconv_ridge = cfg.mem_deconv_ridge
         self.hard_topk = False   # dense soft read while training; True = sparse top-k (inference)
+        # Learnable softmax temperature for the episodic kNN read (see _retrieve). A raw
+        # Parameter so Newneko1._init_weights leaves it alone. init log(20): with per-head
+        # cosines averaged into [-1,1] that gives a best-vs-rest logit gap of up to 20,
+        # comfortably above log(mem_capacity)=log(4096)=8.3, so the store can actually address.
+        self.read_logit_scale = nn.Parameter(torch.tensor(20.0).log())
         self.chunk = cfg.mem_chunk   # chunk size for the parallel delta-rule scan
         self.scan_budget = 32_000_000   # max ELEMENTS (not bytes) of one (N,C,C) work tensor per group
+        # Can the (N,C,C) decay matrix Rm be factorised into per-token scalings? (see
+        # _chunk_scan_core). Rm[i,j] = exp(L_{i-1} - L_j) splits as exp(L_{i-1}-Lmid) *
+        # exp(Lmid-L_j), which removes the whole (N,C,C) tensor -- but each factor is now a
+        # BARE exponential rather than a difference, so it can under/overflow where the
+        # log-space difference could not. Referencing to the chunk MIDPOINT (not the start)
+        # halves the worst-case exponent to (C/2)*(-log decay_min); guard on that. fp32 exp
+        # underflows to zero near -87, so 80 leaves headroom. The bound is STATIC (config
+        # only, no data), so the branch is decided once here -- no device sync, no shape
+        # change, and the forward stays CUDA-graph capturable.
+        self._decay_span = 0.5 * self.chunk * -float(torch.log(torch.tensor(self.decay_min)))
+        self._decay_factorable = self._decay_span < 80.0
+        # MEASURED (RTX 5060, d128/nH4, steady 2760 MHz, interleaved A/B, median of 9):
+        #   T=2048  0.96x   T=8192  0.98x   T=32768  1.09x   T=65536  1.06x
+        # i.e. the factorisation only pays once the (N,C,C) working set stops fitting in L2 --
+        # below that the three extra (N,C,kd) scalings cost more than the saved traffic, since
+        # M, the tril, and the triangular solve are still (N,C,C) regardless. Gate on the
+        # working-set size so the win is taken at long context (the regime this architecture
+        # exists for) without the short-context regression. Elements, not bytes; ~16 MB in fp32.
+        self.factor_min_elems = 4_000_000
 
         # multi-head projections (keys/queries may be narrower than values)
         self.q_proj = nn.Linear(cfg.d_model, self.k_total, bias=False)
@@ -101,16 +125,29 @@ class EpisodicMemory(nn.Module):
         self._ptr: int = 0
 
     # ---------------- projections / gates ----------------
-    def _apply_phase(self, x: torch.Tensor, Theta: torch.Tensor) -> torch.Tensor:
+    def _phase_cos_sin(self, Theta: torch.Tensor, dtype: torch.dtype):
+        """(cos, sin) of the multi-frequency phase code. Theta: (B,nH,T) -> (B,nH,T,kd/2).
+
+        Split out of ``_apply_phase`` because q and k rotate by the SAME Theta: computing
+        the transcendentals once and reusing them halves the cos/sin traffic in the hot
+        projection path (they were previously evaluated twice per call, once per tensor).
+        """
+        ang = Theta.unsqueeze(-1) * self.inv_freq.to(dtype)         # (B,nH,T,kd/2)
+        return torch.cos(ang), torch.sin(ang)
+
+    def _apply_phase(self, x: torch.Tensor, Theta: torch.Tensor | None = None,
+                     cos: torch.Tensor | None = None, sin: torch.Tensor | None = None
+                     ) -> torch.Tensor:
         """Rotate x by the cumulative phase Theta (orthogonal -> preserves unit norm).
 
         x: (B, nH, T, kd)   Theta: (B, nH, T)  ->  (B, nH, T, kd)
         Pairs dim p with dim p+kd/2 and rotates by ``Theta * inv_freq[p]``, so each head
         carries a multi-frequency positional code driven by its own learned clock.
+        Pass a precomputed ``cos``/``sin`` pair to skip re-deriving them from Theta.
         """
         half = self.kd // 2
-        ang = Theta.unsqueeze(-1) * self.inv_freq.to(x.dtype)      # (B,nH,T,kd/2)
-        cos, sin = torch.cos(ang), torch.sin(ang)
+        if cos is None:
+            cos, sin = self._phase_cos_sin(Theta, x.dtype)
         x1, x2 = x[..., :half], x[..., half:]
         return torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
 
@@ -144,8 +181,10 @@ class EpisodicMemory(nn.Module):
             Theta = torch.cumsum(theta, dim=2)                      # (B,nH,T) cumulative clock
             if theta_offset is not None:
                 Theta = Theta + theta_offset                        # continue a previous window's clock
-            q = self._apply_phase(q, Theta)                         # read at phase Theta_t
-            k = self._apply_phase(k, Theta)                         # write at phase Theta_j
+            # q and k rotate by the SAME clock -> derive cos/sin once and share them
+            pcos, psin = self._phase_cos_sin(Theta, q.dtype)
+            q = self._apply_phase(q, cos=pcos, sin=psin)            # read at phase Theta_t
+            k = self._apply_phase(k, cos=pcos, sin=psin)            # write at phase Theta_j
         else:
             Theta = None
         if self.use_fmm:
@@ -153,8 +192,9 @@ class EpisodicMemory(nn.Module):
             # keys in different contexts get different rotations -> separable in frequency (a learnable
             # capacity axis). Composes with the phase clock (both orthogonal). Off -> block skipped.
             band = self.fmm_gain.view(1, -1, 1) * torch.tanh(self.fmm_proj(H)).transpose(1, 2)  # (B,nH,T)
-            q = self._apply_phase(q, band)
-            k = self._apply_phase(k, band)
+            bcos, bsin = self._phase_cos_sin(band, q.dtype)         # shared by q and k, as above
+            q = self._apply_phase(q, cos=bcos, sin=bsin)
+            k = self._apply_phase(k, cos=bcos, sin=bsin)
         v = self.v_proj(H).view(B, T, nH, hd).transpose(1, 2)      # (B,nH,T,hd)
         if self.dual_value and nH > 1:
             # dual routes: first heads store SUCCESSOR values (k=x_j, v=x_{j+1} -> induction),
@@ -267,9 +307,23 @@ class EpisodicMemory(nn.Module):
             g_prev = torch.exp(L_prev).unsqueeze(-1)                  # gamma_{i-1}
             g_car = torch.exp(L[:, -1:] - L).unsqueeze(-1)            # gamma_C/gamma_i
             Gam = torch.exp(L[:, -1])                                 # (N,) full-chunk decay
-            Rm = torch.exp(torch.clamp(L_prev.unsqueeze(-1) - L.unsqueeze(1), max=0.0))
-            KK = torch.bmm(Kc, Kc.transpose(1, 2))                    # raw pairwise k_i.k_j
-            M = eyeC + bc * torch.tril(Rm * KK, diagonal=-1)          # unit lower-tri
+            # The strictly-causal decay matrix Rm[i,j] = exp(L_{i-1} - L_j) enters ONLY as
+            # tril(Rm * (X @ Kc^T), -1) for X in {Kc, Qc}. On that strict lower triangle the
+            # clamp is inactive (L is non-increasing => the exponent is already <= 0) and Rm
+            # is rank-1 in log space, so it factorises into per-token scalings of the two
+            # operands -- no (N,C,C) tensor, no two (N,C,C) multiplies. Midpoint-referenced
+            # to halve the exponent range; see _decay_factorable for the safety bound.
+            if self._decay_factorable and N * C * C >= self.factor_min_elems:
+                Lmid = L[:, C // 2:C // 2 + 1]                        # (N,1) reference point
+                dq = torch.exp(L_prev - Lmid).unsqueeze(-1)           # (N,C,1) row scaling
+                Kd = (Kc * torch.exp(Lmid - L).unsqueeze(-1)).transpose(1, 2)   # (N,kd,C)
+                M = eyeC + bc * torch.tril(torch.bmm(Kc * dq, Kd), diagonal=-1)
+            else:
+                # log-space fallback: a bare exp would under/overflow at this decay range
+                Rm = torch.exp(torch.clamp(L_prev.unsqueeze(-1) - L.unsqueeze(1), max=0.0))
+                Kd = Kc.transpose(1, 2)
+                dq = None
+                M = eyeC + bc * torch.tril(Rm * torch.bmm(Kc, Kd), diagonal=-1)
             rhs = torch.cat([bc * Vc, bc * (Kc * g_prev)], dim=-1)    # (N,C,hd+kd)
             PU = torch.linalg.solve_triangular(M, rhs, upper=False, unitriangular=True)
             Pv, Pk = PU[..., :hd], PU[..., hd:]
@@ -277,31 +331,40 @@ class EpisodicMemory(nn.Module):
             Amat = (Gam.view(N, 1, 1) * eyeK - torch.bmm(Kcar, Pk)).view(BH, gg, kd, kd)
             Bmat = torch.bmm(Kcar, Pv).view(BH, gg, kd, hd)
             Ah, Bh = Amat, Bmat
-            if gg > 1 and not (torch.is_grad_enabled()
-                               and (Amat.requires_grad or Bmat.requires_grad)):
-                # no-grad fast path (M1): preallocate once, update only the [d:] suffix in place;
-                # bitwise identical to the cat form (same kernels, old values, commutative add).
-                Ah = Amat.clone(); Bh = Bmat.clone()
+            if gg > 1:
+                # Hillis-Steele scan over the chunk transitions. Both updates left-multiply by
+                # the SAME Ah[:, d:], so A and B travel as one [A | B] block and each round costs
+                # ONE batched matmul instead of two. Measured at T=8192 (BH=4, nb=128, kd=hd=32)
+                # this scan was 1.43 of the 2.22 ms scan -- 64%, and latency-bound on 512-way
+                # batches of 32x32 GEMMs, not FLOP-bound. Fusing halves the GEMM launches:
+                # 1.43 -> 0.74 ms (1.88x), bitwise identical to the split form (verified 0.0e+00)
+                # and equal to a brute-force sequential recurrence to 5e-07.
+                AB = torch.cat([Amat, Bmat], dim=-1)          # (BH, gg, kd, kd+hd)
+                no_grad_path = not (torch.is_grad_enabled()
+                                    and (Amat.requires_grad or Bmat.requires_grad))
                 d = 1
                 while d < gg:
-                    updB = torch.matmul(Ah[:, d:], Bh[:, :-d]).add_(Bh[:, d:])
-                    updA = torch.matmul(Ah[:, d:], Ah[:, :-d])
-                    Bh.narrow(1, d, gg - d).copy_(updB)
-                    Ah.narrow(1, d, gg - d).copy_(updA)
+                    # [A|B]_i <- A_i @ [A|B]_{i-d}, then re-add B_i to the B half
+                    upd = torch.matmul(AB[:, d:, :, :kd], AB[:, :-d])
+                    if no_grad_path:
+                        # in-place suffix update: same kernels, same old values, commutative add
+                        upd[..., kd:].add_(AB[:, d:, :, kd:])
+                        AB.narrow(1, d, gg - d).copy_(upd)
+                    else:
+                        # autograd: stay out-of-place (in-place segment writes trip matmul's
+                        # saved-view version counter under a double buffer)
+                        upd = torch.cat([upd[..., :kd], upd[..., kd:] + AB[:, d:, :, kd:]], dim=-1)
+                        AB = torch.cat([AB[:, :d], upd], dim=1)
                     d *= 2
-            else:
-                # autograd path: out-of-place cat keeps the graph intact (in-place segment
-                # writes trip matmul's saved-view version counter under a double buffer).
-                d = 1
-                while d < gg:
-                    Bh = torch.cat([Bh[:, :d], Bh[:, d:] + torch.matmul(Ah[:, d:], Bh[:, :-d])], dim=1)
-                    Ah = torch.cat([Ah[:, :d], torch.matmul(Ah[:, d:], Ah[:, :-d])], dim=1)
-                    d *= 2
+                Ah, Bh = AB[..., :kd], AB[..., kd:]
             # fold in the state carried from previous groups/windows: S_c = Ah_c S_in + Bh_c
             S_all = torch.matmul(Ah, S.unsqueeze(1)) + Bh             # states AFTER each chunk
             Sp = torch.cat([S.unsqueeze(1), S_all[:, :-1]], dim=1).reshape(N, kd, hd)
             S = S_all[:, -1]                                          # carry to next group
-            W = torch.tril(Rm * torch.bmm(Qc, Kc.transpose(1, 2)), diagonal=-1)
+            # same factorisation as M above: fold the decay into the operands, or fall back
+            # to the explicit log-space Rm when the exponent range is unsafe.
+            QK = torch.bmm(Qc * dq, Kd) if dq is not None else Rm * torch.bmm(Qc, Kd)
+            W = torch.tril(QK, diagonal=-1)
             U = Pv - torch.bmm(Pk, Sp)
             O = torch.bmm(Qc * g_prev, Sp) + torch.bmm(W, U)          # (N,C,hd)
             outs.append(O.view(BH, gg * C, hd))
@@ -470,12 +533,30 @@ class EpisodicMemory(nn.Module):
         cand_v: torch.Tensor,     # (B, Tc, D)
         allowed: torch.Tensor | None = None,   # (B, Tq, Tc) bool, True = usable
     ) -> torch.Tensor:
+        """Content-addressed softmax read over the episodic store.
+
+        TEMPERATURE (this was the store's fatal bug). Stored keys are per-head unit
+        vectors, so q.k is a sum of nH cosines -- bounded, tiny, and previously divided
+        AGAIN by sqrt(k_total). Measured at d_model=256/nH=4 with 512 stored items the
+        logit spread was 0.435 and the top softmax weight 0.00242 against a uniform
+        baseline of 0.00195: the "retrieval" was averaging the whole store, 1.24x above
+        chance. Softmax needs the best-vs-rest logit gap to clear ~log(Tc) to address at
+        all (Tc=4096 -> 8.3), which a bounded cosine can never do unscaled.
+
+        Fix: normalise the query per head too, average the per-head cosines into [-1, 1],
+        and multiply by a LEARNABLE temperature (CLIP-style logit scale, init 20, capped
+        at 100 so a saturating softmax cannot kill the gradient). q is also no longer
+        borrowing the delta-scan's projection scale, which is tuned for a different job.
+        """
         B, Tq, d = q.shape
         Tc = cand_k.shape[1]
         if Tc == 0:
             return q.new_zeros(B, Tq, self.d_model)
 
-        scores = torch.einsum("bqd,bcd->bqc", q, cand_k) * (d ** -0.5)    # (B,Tq,Tc)
+        # per-head unit-normalise the query so it matches the stored keys' geometry
+        qn = F.normalize(q.view(B, Tq, self.n_heads, self.kd), dim=-1).view(B, Tq, d)
+        cos = torch.einsum("bqd,bcd->bqc", qn, cand_k) / self.n_heads    # (B,Tq,Tc) in [-1,1]
+        scores = cos * self.read_logit_scale.exp().clamp(max=100.0)
         if allowed is not None:
             valid_row = allowed.any(dim=-1, keepdim=True)                 # (B,Tq,1)
             scores = scores.masked_fill(~allowed, float("-inf"))

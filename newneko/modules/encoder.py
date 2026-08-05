@@ -10,6 +10,8 @@ kernel would make it truly linear in memory -- a Phase-3 optimisation).
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -113,27 +115,54 @@ class DenseFFN(nn.Module):
 
 
 class MoEFeedForward(nn.Module):
-    """Top-k Mixture-of-Experts with a load-balancing auxiliary loss."""
+    """Top-k Mixture-of-Experts with a load-balancing auxiliary loss.
+
+    Two dispatch paths, chosen by ``cfg.moe_capacity_factor``:
+
+    * 0.0 (default) -- exact sorted dispatch. Every routed token reaches its expert, but
+      the per-expert slice boundaries must be known on the HOST, so it pays one
+      ``counts.tolist()`` device sync per layer per forward and its shapes are data
+      dependent. Bitwise unchanged from before.
+    * > 0 -- fixed-capacity dispatch. Each expert gets exactly
+      ``ceil(N*top_k/E * factor)`` slots, so every shape is static and NO value ever
+      moves to the host. This is what makes the forward CUDA-graph capturable: profiling
+      showed the model is launch-bound (T=512, batch 1->16 is 16x the work for 1.2x the
+      time), and that one sync was the only capture blocker in the whole eval forward.
+      It also collapses E separate Linear calls into 2 batched matmuls.
+      Cost: tokens past an expert's capacity are DROPPED (standard Switch behaviour);
+      ``last_drop_frac`` records how many, as a device tensor so reading it stays optional.
+    """
 
     def __init__(self, cfg: NewnekoConfig):
         super().__init__()
         self.n_experts = cfg.n_experts
         self.top_k = cfg.moe_top_k
         self.aux_weight = cfg.moe_aux_loss_weight
+        self.capacity_factor = cfg.moe_capacity_factor
         self.router = nn.Linear(cfg.d_model, cfg.n_experts, bias=False)
         self.experts = nn.ModuleList(
             [Expert(cfg.d_model, cfg.d_ff) for _ in range(cfg.n_experts)]
         )
+        # device-side drop counter (never synced; inspect explicitly if you care)
+        self.register_buffer("last_drop_frac", torch.zeros(()), persistent=False)
 
-    def forward(self, x: torch.Tensor):
-        B, T, D = x.shape
-        x_flat = x.reshape(-1, D)                         # (N, D)
-
+    def _route(self, x_flat: torch.Tensor):
+        """Shared routing maths: top-k ids, renormalised weights, and the aux loss."""
         logits = self.router(x_flat)                      # (N, E)
         probs = F.softmax(logits, dim=-1)
         topk_probs, topk_idx = probs.topk(self.top_k, dim=-1)   # (N, k)
         topk_probs = topk_probs / topk_probs.sum(dim=-1, keepdim=True).clamp(min=1e-9)
+        # load-balancing aux loss (GShard/Switch style): E * sum_e f_e * P_e
+        with torch.no_grad():
+            one_hot = F.one_hot(topk_idx, self.n_experts).sum(dim=1).clamp(max=1).float()
+            f_e = one_hot.mean(dim=0)                     # fraction of tokens -> expert e
+        P_e = probs.mean(dim=0)                           # mean routing prob to expert e
+        aux = self.aux_weight * self.n_experts * (f_e * P_e).sum()
+        return topk_probs, topk_idx, aux
 
+    def _forward_exact(self, x_flat: torch.Tensor, topk_probs, topk_idx):
+        """Exact sorted dispatch (default). One host sync; data-dependent shapes."""
+        D = x_flat.shape[-1]
         # Sorted dispatch: cluster the N*k (token, expert) slots by expert id so every
         # expert consumes ONE contiguous slice. This kills the per-expert nonzero/mask
         # work and -- crucially -- the per-expert `.any()` host round-trips of the naive
@@ -154,14 +183,53 @@ class MoEFeedForward(nn.Module):
         w = topk_probs.reshape(-1)[order].unsqueeze(-1)   # routing weight per sorted slot
         out = torch.zeros_like(x_flat)
         out.index_add_(0, tok, w * yg)
+        return out
 
-        # load-balancing aux loss (GShard/Switch style): E * sum_e f_e * P_e
-        with torch.no_grad():
-            one_hot = F.one_hot(topk_idx, self.n_experts).sum(dim=1).clamp(max=1).float()
-            f_e = one_hot.mean(dim=0)                     # fraction of tokens -> expert e
-        P_e = probs.mean(dim=0)                           # mean routing prob to expert e
-        aux = self.aux_weight * self.n_experts * (f_e * P_e).sum()
+    def _forward_capacity(self, x_flat: torch.Tensor, topk_probs, topk_idx):
+        """Fixed-capacity dispatch: static shapes, zero host syncs, 2 batched matmuls."""
+        N, D = x_flat.shape
+        E, k = self.n_experts, self.top_k
+        n_slot = N * k
+        cap = max(1, int(math.ceil(n_slot / E * self.capacity_factor)))
 
+        flat_e = topk_idx.reshape(-1)                                   # (n_slot,)
+        order = torch.argsort(flat_e, stable=True)
+        # rank of each slot inside the sorted order, then inside its own expert
+        rank = torch.empty_like(order)
+        rank[order] = torch.arange(n_slot, device=x_flat.device)
+        # scatter_add_, NOT bincount: bincount reads the max element back to the host to
+        # size its output (even with minlength), which aborts CUDA-graph capture.
+        counts = torch.zeros(E, dtype=flat_e.dtype, device=x_flat.device)
+        counts.scatter_add_(0, flat_e, torch.ones_like(flat_e))          # (E,)
+        offsets = torch.cumsum(counts, 0) - counts                      # (E,) first slot per expert
+        pos = rank - offsets[flat_e]                                    # (n_slot,) rank within expert
+        keep = pos < cap                                                # overflow -> dropped
+        # dropped slots are parked in one trash row so every shape stays static
+        slot = torch.where(keep, flat_e * cap + pos, torch.full_like(pos, E * cap))
+        src_tok = torch.arange(n_slot, device=x_flat.device) // k       # source token per slot
+
+        xe = x_flat.new_zeros(E * cap + 1, D)
+        xe.index_copy_(0, slot, x_flat[src_tok])                        # trash row absorbs drops
+        xe = xe[: E * cap].view(E, cap, D)
+
+        # 2 batched matmuls instead of E separate Linear calls
+        W1 = torch.stack([e.w1.weight.t() for e in self.experts])       # (E, D, d_ff)
+        W2 = torch.stack([e.w2.weight.t() for e in self.experts])       # (E, d_ff, D)
+        ye = torch.bmm(F.silu(torch.bmm(xe, W1)), W2).reshape(E * cap, D)
+        ye = torch.cat([ye, ye.new_zeros(1, D)], dim=0)                 # restore the trash row
+
+        w = topk_probs.reshape(-1).unsqueeze(-1) * keep.unsqueeze(-1).to(x_flat.dtype)
+        out = torch.zeros_like(x_flat)
+        out.index_add_(0, src_tok, w * ye[slot])
+        self.last_drop_frac = (~keep).float().mean().detach()           # device-side, no sync
+        return out
+
+    def forward(self, x: torch.Tensor):
+        B, T, D = x.shape
+        x_flat = x.reshape(-1, D)                         # (N, D)
+        topk_probs, topk_idx, aux = self._route(x_flat)
+        out = (self._forward_capacity(x_flat, topk_probs, topk_idx) if self.capacity_factor > 0
+               else self._forward_exact(x_flat, topk_probs, topk_idx))
         return out.view(B, T, D), aux
 
 
