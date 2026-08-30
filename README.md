@@ -22,6 +22,93 @@ Newneko 将短程建模、长程记忆和可选的额外推理计算拆成独立
 RMSNorm → 下一 token 预测 + JEPA 风格辅助损失
 ```
 
+## 独特设计与核心机制
+
+下面这些不是普通 Transformer 的默认组件，而是 Artneko / Newneko 1 当前代码中重点探索的设计。这里使用“独特设计”描述仓库的实现与设计主张；是否构成学术意义上的首创，仍应结合相关论文和实验进行独立文献对比。
+
+### 1. 内容驱动的相位时钟（Content-driven Phase Clock）
+
+记忆模块不只依赖 token 内容，也学习一个**每个记忆头独立的相位时钟**：
+
+```text
+theta_t = phase_base + phase_gain × tanh(phase_proj(h_t))
+Theta_t = cumsum(theta_t)
+q_t, k_t = rotate(q_t, Theta_t), rotate(k_t, Theta_t)
+```
+
+查询和写入键使用同一个累计相位，因此两个时间点之间实际比较的是 `Theta_t - Theta_j`：
+
+- 相位是内容驱动的，不是简单的绝对 index 编码；遇到 filler token 时，时钟可以学会放慢，降低长度外推时的绝对位置依赖。
+- 多频率旋转把相对位置变成记忆寻址信号，让相同内容在不同相对位置拥有不同的读取几何。
+- 相位是正交旋转，不改变向量范数；在流式推理时只需携带窗口末端的相位偏移，就能继续处理后续上下文。
+
+这使 phase clock 同时承担“位置编码”和“记忆地址调制”两种职责，而不是在输入端附加一次固定位置 embedding。
+
+### 2. 双值、多头 DeltaNet 记忆
+
+每个启用 memory 的编码器 block 都有一组独立的 associative state。写入采用带擦除的 delta rule（伪代码）：
+
+```text
+S_t = S_(t-1) + beta_t · k_t · (v_t - k_t^T S_(t-1))
+o_t = q_t^T S_(t-1)       # 先读，再写，保持因果性
+```
+
+实现上的关键点包括：
+
+- **多头记忆**：不同头维护独立的键值矩阵，减少键碰撞，并允许不同头学习不同的寻址模式。
+- **dual-value 路由**：一半头存储 successor value（适合 induction / 下一项预测），另一半存储 self value（适合直接定位和读取当前关联），弥补只存 successor 时第一个 token 没有前驱的问题。
+- **可学习写入强度与遗忘门**：`beta_t` 控制写入/覆盖力度，`decay_t` 按头决定旧关联保留多久；写入还可以由 `write_salience` 进一步缩放。
+- **读写解耦**：`mem_key_dim` 可以小于 value 维度，在保持较大表示空间的同时降低寻址成本。
+
+这条路径让局部注意力负责短程关系，固定大小的状态负责跨窗口关联，不需要为每个新 token 保存完整的历史 attention matrix。
+
+### 3. 对数空间的分块并行扫描
+
+Delta rule 本身是递归的，但仓库没有把它实现成逐 token 的 Python 循环。记忆模块将递归改写为 chunk 内的 WY/仿射状态形式，并用 Hillis–Steele scan 并行合并 chunk transition：
+
+- 遗忘因子在 log-space 中累积，读取时使用差分指数，避免长序列中累计乘积下溢。
+- incoming state 对整个 chunk 保持仿射关系，因此同一个扫描内核既能处理普通 forward，也能携带 state 处理 streaming forward。
+- 计算不构造 `T × T` 的 attention score；chunk 大小只影响工作集与显存占用。
+
+这是一种“递归记忆 + 并行硬件执行”的折中：保留 recurrent memory 的固定状态语义，同时利用 GPU 的批量矩阵运算。
+
+### 4. 三信号神经调节门与惊奇度写入
+
+`NeuromodulatoryGate` 从隐状态产生三个 per-token 控制信号：
+
+| 信号 | 控制对象 |
+| --- | --- |
+| `precision` | 当前 token 应该多大程度信任检索到的记忆，而不是局部上下文。 |
+| `write_salience` | 当前 token 是否值得写入 episodic memory，以及写入强度。 |
+| `halt_bias` | 迭代推理器何时停止继续思考。 |
+
+可选的 `SurpriseEstimator` 会根据预测误差估计 surprise，并提升对应 token 的记忆写入 salience——也就是“把意外的信息记得更牢”。这让记忆不再是对所有 token 无差别写入，而是由内容、精度和推理状态共同调节。
+
+### 5. 固定容量记忆与可扩展检索的两条长上下文路径
+
+仓库把“快速压缩记忆”和“可扩展外部检索”分开：
+
+1. `EpisodicMemory.forward()` 使用固定维度的 DeltaNet state，适合训练期和每个 block 内的快速长程混合。
+2. `reset() / write() / read()` 使用 ring buffer 保存 detached 的 key/value，并通过带可学习温度的 kNN softmax 读取，适合跨窗口的长上下文推理。
+3. `long_context_logits()` 在窗口之间传递 DeltaNet state 与 phase offset，并用一个 token 的 look-ahead 修复窗口边界的 successor value；在支持范围内，streaming path 与完整 forward 保持等价。
+4. 可选的 RETRO-lite 把历史切成 chunk，只检索严格早于当前 chunk 的 top-k 邻居；也可以加载预嵌入的外部 chunk library，突破固定状态的容量上限。
+
+### 6. 计算量随难度变化的推理器
+
+`IterativeReasoner` 复用同一个 refinement block，多次迭代并学习 per-token halt distribution：简单位置可以较早停止，困难位置获得更多 test-time compute。其扩展机制包括：
+
+- **multi-branch latent thinking**：并行生成多个隐空间分支，再用 confidence softmax 融合；分支使用小幅固定 prior 打破完全对称导致的 branch collapse。
+- **adaptive width**：先做无梯度难度 triage，简单样本走单分支，只有困难样本展开完整的 `K` 分支，从而把分支计算预算放在真正需要的样本上。
+- **energy reasoner**：可选的另一种基于能量轨迹的停止机制，与 branch reasoner 互斥，用于研究不同的 halting 信号。
+
+### 7. 其他可组合的研究机制
+
+- **FMM（frequency-multiplexed memory）**：在累计 phase clock 之外增加由内容驱动的绝对频带，让不同上下文中的相同内容可以在频率空间分离；默认关闭。
+- **read-side deconvolution**：可选地累积 gated-Hebbian 的键二阶矩，并用带 ridge 的伪逆修正 key cross-talk；这是以额外读取计算换取固定状态容量的实验路径，默认关闭。
+- **fast / slow dual clock**：`ChunkSlowStream` 对历史 chunk 做因果的粗粒度混合，同时避免把同一 chunk 内的未来 token 泄漏给当前 token。
+- **CUDA-graph 友好的 MoE dispatch**：`moe_capacity_factor > 0` 时使用固定容量和静态形状，把 token 路由转换为批量矩阵乘；代价是超出专家容量的路由会被丢弃。
+- **JEPA 风格 latent prediction**：预测模型自身未来 latent，而不是只依赖离散 token 的 next-token loss，用作可选的表征学习辅助目标。
+
 主要组件：
 
 | 组件 | 作用 |
